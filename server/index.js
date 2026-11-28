@@ -114,6 +114,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 // Health check
 app.get('/health', (req, res) => res.json({ status: 'ok', db: isDbReady() ? 'ok' : 'unavailable', version: '1.0.0', timestamp: new Date().toISOString() }));
+// TEMPORARY: report this server's outbound IPs (for Shopify's IP allowlist). Remove after setup.app.get('/health/egress', async (req, res) => {  const seen = {};  for (let i = 0; i < 12; i++) {    for (const url of ['https://api.ipify.org', 'https://checkip.amazonaws.com']) {      try { const ip = (await (await fetch(url)).text()).trim(); seen[ip] = (seen[ip] || 0) + 1; } catch {}    }  }  res.json({ outbound: seen });});
 
 // Privacy policy (publicly accessible — required for Shopify App Store)
 app.get('/privacy', (req, res) => {
