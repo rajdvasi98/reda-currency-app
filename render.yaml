@@ -1,6 +1,14 @@
 # Render blueprint for the app server (free web service).
 # The database is an external PostgreSQL (Neon free tier, no expiry): set DATABASE_URL to its
 # connection string in the Render dashboard. Render's own free PostgreSQL expires after 30 days.
+#
+# Shopify IP allowlist (required for public apps since 2026-11-20; without it the app is delisted):
+# Dev Dashboard > Multi Currency Converter > Settings > IP allowlist is ENFORCED with this
+# service's Render outbound ranges (Oregon), from Render > service > Connect > Outbound:
+#   74.220.48.0/24
+#   74.220.56.0/24
+# If Render changes these ranges or the service moves region/account, update the allowlist
+# first (Run test must show 0 blocked), or every Admin API call from this server is rejected.
 services:
   - type: web
     name: multi-currency-app
