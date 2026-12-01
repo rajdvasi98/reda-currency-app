@@ -10,6 +10,16 @@ embedded = true
 # Uses only the Billing API, the shop query, and a theme app extension, none of which need an access scope.
 scopes = ""
 
+[network_access]
+# Every external origin the storefront code contacts (theme app embed: currency-widget.js).
+# Required for apps that run on the online store; the widget script itself is served by Shopify.
+#   - our API: /api/proxy/config and /api/proxy/detect
+#   - flag images in the currency selector
+allowed_sources = [
+  "https://reda-currency-app.onrender.com",
+  "https://flagcdn.com",
+]
+
 [auth]
 redirect_urls = [
   "https://reda-currency-app.onrender.com/api/auth/callback"
