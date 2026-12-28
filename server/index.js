@@ -6,7 +6,7 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import { initDb, isDbReady } from './database/init.js';
+import { initDb, isDbReady, dbGet } from './database/init.js';
 import { validateShopDomain } from './middleware/hmac.js';
 import { startRateScheduler } from './services/exchangeRate.js';
 import authRoutes from './routes/auth.js';
@@ -112,8 +112,24 @@ if (process.env.NODE_ENV !== 'production') {
   app.use('/api/test', testHelpersRoutes);
 }
 
-// Health check
-app.get('/health', (req, res) => res.json({ status: 'ok', db: isDbReady() ? 'ok' : 'unavailable', version: '1.0.0', timestamp: new Date().toISOString() }));
+// Health check. Plain /health never touches the database: the keep-alive job pings it every
+// 5 minutes, and waking serverless Postgres that often would burn its free compute allowance.
+// /health?db=1 runs a real query, because "connected at startup" says nothing about now.
+app.get('/health', async (req, res) => {
+  const body = { status: 'ok', db: isDbReady() ? 'ok' : 'unavailable', version: '1.0.0', timestamp: new Date().toISOString() };
+  if (req.query.db === '1' && isDbReady()) {
+    try {
+      await Promise.race([
+        dbGet('SELECT 1 AS ok'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('query timed out after 15s')), 15000)),
+      ]);
+    } catch (err) {
+      body.db = 'error';
+      body.dbError = { code: err.code || null, message: String(err.message).slice(0, 200) };
+    }
+  }
+  res.json(body);
+});
 
 // Privacy policy (publicly accessible — required for Shopify App Store)
 app.get('/privacy', (req, res) => {
