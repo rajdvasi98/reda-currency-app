@@ -117,6 +117,7 @@ if (process.env.NODE_ENV !== 'production') {
 // /health?db=1 runs a real query, because "connected at startup" says nothing about now.
 app.get('/health', async (req, res) => {
   const body = { status: 'ok', db: isDbReady() ? 'ok' : 'unavailable', version: '1.0.0', timestamp: new Date().toISOString() };
+  if (req.query.db === '1' && !isDbReady() && lastDbError) body.dbError = lastDbError;
   if (req.query.db === '1' && isDbReady()) {
     try {
       await Promise.race([
@@ -238,11 +239,15 @@ app.use((err, req, res, next) => {
 
 // Serve HTTP right away and keep retrying the database: a database outage must not take down
 // the whole service (a crash-restart loop also takes /health and the storefront with it).
+let lastDbError = null;
+
 async function connectDb(attempt = 1) {
   try {
     await initDb();
+    lastDbError = null;
     startRateScheduler();
   } catch (err) {
+    lastDbError = { attempt, code: err.code || null, message: String(err.message).replace(/\/\/[^@\s]*@/g, '//***@').slice(0, 200), at: new Date().toISOString() };
     const delay = Math.min(60, 5 * attempt);
     console.error(`[DB] Connection failed (attempt ${attempt}): ${err.message}. Retrying in ${delay}s`);
     setTimeout(() => connectDb(attempt + 1), delay * 1000);
