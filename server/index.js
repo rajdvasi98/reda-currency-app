@@ -79,7 +79,7 @@ app.use('/admin', express.static(join(__dirname, '../dist/client')));
 // Shopify retries webhooks; the storefront widget and the admin handle the error and retry.
 app.use('/api', (req, res, next) => {
   if (isDbReady()) return next();
-  res.set('Retry-After', '30').status(503).json({ error: 'The app is starting up. Please try again in a moment.' });
+  res.set('Retry-After', '60').status(503).json({ error: 'Multi Currency Converter is temporarily unavailable. Please try again later. Your settings are not affected.' });
 });
 
 // Webhooks (raw body needed — registered before JSON middleware)
