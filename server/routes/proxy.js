@@ -8,7 +8,7 @@
  *   GET /api/proxy/prices   → batch-convert prices for a list of amounts
  */
 import { Router } from 'express';
-import { dbGet, dbAll, parseDbTime } from '../database/init.js';
+import { dbGet, dbAll, parseDbTime, onDbWrite } from '../database/init.js';
 import { detectCountry, extractClientIp } from '../services/geolocation.js';
 import { convertPrice } from '../services/priceConverter.js';
 
@@ -39,18 +39,21 @@ function setPublicHeaders(res) {
   res.set('Access-Control-Allow-Origin', '*');
 }
 
-/**
- * GET /api/proxy/config?shop=
- * Returns all config the widget needs: countries, currencies, rates, settings.
- * Called once on page load by the widget.
+/*
+ * Storefront snapshots are kept in memory. Every shopper page view calls /config and /detect,
+ * and running ~7 queries each time kept the serverless database awake around the clock, which
+ * used up its free monthly compute (Dec 2026 outage). The data changes only when something is
+ * saved, and any database write clears the whole cache (see onDbWrite), so merchant changes
+ * still show at once. The TTL only bounds time-based changes, such as the install grace ending.
  */
-router.get('/config', async (req, res) => {
-  const shop = req.query.shop;
-  if (!shop) return res.status(400).json({ error: 'Missing shop' });
+const SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_CACHED_SHOPS = 2000;
+const snapshots = new Map(); // shop -> { expires, promise }
+onDbWrite(() => snapshots.clear());
 
+async function buildSnapshot(shop) {
   const { shopRow, reason } = await getStorefrontShop(shop);
-  setPublicHeaders(res);
-  if (!shopRow) return res.json({ active: false, reason });
+  if (!shopRow) return { active: false, reason };
 
   const countries = await dbAll(
     'SELECT * FROM countries WHERE shop_id = $1 AND is_enabled = 1 ORDER BY country_name',
@@ -77,25 +80,59 @@ router.get('/config', async (req, res) => {
   const rules = {};
   for (const r of ruleRows) if (!(r.country_code in rules)) rules[r.country_code] = r.percentage_adjustment;
 
-  res.json({
+  return {
     active: true,
-    shop: shop,
-    baseCurrency: shopRow.default_currency,
-    countries,
-    currencies: currencyMap,
-    rates: rateMap,
-    rules,
-    settings: {
-      autoDetect: settings.auto_detect_enabled ?? 1,
-      widgetPosition: settings.widget_position || 'bottom-left',
-      widgetBgColor: settings.widget_bg_color || '#ffffff',
-      widgetTextColor: settings.widget_text_color || '#1a1a1a',
-      widgetAccentColor: settings.widget_accent_color || '#3b82f6',
-      fallbackCountry: settings.fallback_country || 'US',
-      showFlags: settings.show_flags ?? 1,
-      showCountryName: settings.show_country_name ?? 1,
+    shopRow,
+    config: {
+      active: true,
+      shop: shop,
+      baseCurrency: shopRow.default_currency,
+      countries,
+      currencies: currencyMap,
+      rates: rateMap,
+      rules,
+      settings: {
+        autoDetect: settings.auto_detect_enabled ?? 1,
+        widgetPosition: settings.widget_position || 'bottom-left',
+        widgetBgColor: settings.widget_bg_color || '#ffffff',
+        widgetTextColor: settings.widget_text_color || '#1a1a1a',
+        widgetAccentColor: settings.widget_accent_color || '#3b82f6',
+        fallbackCountry: settings.fallback_country || 'US',
+        showFlags: settings.show_flags ?? 1,
+        showCountryName: settings.show_country_name ?? 1,
+      },
     },
-  });
+  };
+}
+
+// Concurrent requests share one in-flight build; a failed build is not cached.
+function getSnapshot(shop) {
+  const hit = snapshots.get(shop);
+  if (hit && hit.expires > Date.now()) return hit.promise;
+  if (snapshots.size >= MAX_CACHED_SHOPS) snapshots.delete(snapshots.keys().next().value);
+  const promise = buildSnapshot(shop);
+  const entry = { expires: Date.now() + SNAPSHOT_TTL_MS, promise };
+  snapshots.set(shop, entry);
+  promise.catch(() => { if (snapshots.get(shop) === entry) snapshots.delete(shop); });
+  return promise;
+}
+
+const isShopDomain = shop => typeof shop === 'string' && /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(shop);
+
+/**
+ * GET /api/proxy/config?shop=
+ * Returns all config the widget needs: countries, currencies, rates, settings.
+ * Called once on page load by the widget.
+ */
+router.get('/config', async (req, res) => {
+  const shop = req.query.shop;
+  if (!shop) return res.status(400).json({ error: 'Missing shop' });
+
+  setPublicHeaders(res);
+  if (!isShopDomain(shop)) return res.json({ active: false, reason: 'not_installed' });
+  const snap = await getSnapshot(shop.toLowerCase());
+  if (!snap.active) return res.json({ active: false, reason: snap.reason });
+  res.json(snap.config);
 });
 
 /**
@@ -107,17 +144,16 @@ router.get('/detect', async (req, res) => {
   if (!shop) return res.status(400).json({ error: 'Missing shop' });
 
   res.set('Access-Control-Allow-Origin', '*');
-  const { shopRow, reason } = await getStorefrontShop(shop);
-  if (!shopRow) return res.json({ active: false, reason, detected: false });
+  if (!isShopDomain(shop)) return res.json({ active: false, reason: 'not_installed', detected: false });
+  const snap = await getSnapshot(shop.toLowerCase());
+  if (!snap.active) return res.json({ active: false, reason: snap.reason, detected: false });
 
   const ip = extractClientIp(req);
   const geoResult = await detectCountry(ip);
 
   if (geoResult.countryCode) {
-    const country = await dbGet(
-      'SELECT * FROM countries WHERE shop_id = $1 AND country_code = $2 AND is_enabled = 1',
-      [shopRow.id, geoResult.countryCode]
-    );
+    // Enabled countries are already in the snapshot: no query per visitor.
+    const country = snap.config.countries.find(c => c.country_code === geoResult.countryCode);
     if (country) {
       return res.json({ active: true, detected: true, country, source: geoResult.source });
     }

@@ -140,25 +140,42 @@ function withPgErrors(fn) {
   }
 }
 
-export async function dbGet(sql, params = []) {
-  if (pool) {
-    const { rows } = await pool.query(sql, params);
-    return rows[0] || null;
+// In-memory caches (storefront config, rate scheduler) register here and are told about every
+// data change. Writes are recognised by the statement itself, because some go through dbGet
+// (INSERT ... RETURNING), so no write can leave a cache stale.
+const writeListeners = new Set();
+export function onDbWrite(fn) { writeListeners.add(fn); }
+const isWrite = sql => /^\s*(insert|update|delete)\b/i.test(sql);
+function notifyWrite(sql) {
+  if (!isWrite(sql)) return;
+  for (const fn of writeListeners) {
+    try { fn(); } catch (err) { console.warn('[DB] write listener failed:', err.message); }
   }
-  return withPgErrors(() => sqliteGetOne(sql, params));
+}
+
+async function query(sql, params) {
+  const result = pool ? await pool.query(sql, params) : null;
+  notifyWrite(sql);
+  return result;
+}
+
+export async function dbGet(sql, params = []) {
+  if (pool) return (await query(sql, params)).rows[0] || null;
+  const row = withPgErrors(() => sqliteGetOne(sql, params));
+  notifyWrite(sql);
+  return row;
 }
 
 export async function dbAll(sql, params = []) {
-  if (pool) {
-    const { rows } = await pool.query(sql, params);
-    return rows;
-  }
-  return withPgErrors(() => sqliteGetAll(sql, params));
+  if (pool) return (await query(sql, params)).rows;
+  const rows = withPgErrors(() => sqliteGetAll(sql, params));
+  notifyWrite(sql);
+  return rows;
 }
 
 export async function dbRun(sql, params = []) {
-  if (pool) {
-    return await pool.query(sql, params);
-  }
-  return withPgErrors(() => sqliteExec(sql, params));
+  if (pool) return await query(sql, params);
+  const result = withPgErrors(() => sqliteExec(sql, params));
+  notifyWrite(sql);
+  return result;
 }

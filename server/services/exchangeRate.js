@@ -4,7 +4,7 @@
  * Fallback: exchangerate.host (in case primary is down).
  * Rates are stored per-shop so each merchant can override individual pairs manually.
  */
-import { dbGet, dbAll, dbRun, parseDbTime } from '../database/init.js';
+import { dbGet, dbAll, dbRun, parseDbTime, onDbWrite } from '../database/init.js';
 
 const EXCHANGE_RATE_API = process.env.EXCHANGE_RATE_API_URL || 'https://open.er-api.com/v6/latest';
 
@@ -45,7 +45,11 @@ export async function fetchAndStoreRates(shopId, baseCurrency, { keepManual = fa
   return { success: true, count: entries.length, base: baseCurrency };
 }
 
+// Returns when the next shop is due, so the scheduler can sleep until then instead of
+// querying (and waking the serverless database) every hour.
 async function refreshDueShops() {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  let nextDue = Date.now() + DAY_MS;
   const shops = await dbAll(`
     SELECT s.id, s.default_currency, st.rate_update_interval
     FROM shops s
@@ -61,16 +65,39 @@ async function refreshDueShops() {
     );
     const intervalMs = Math.max(1, shop.rate_update_interval || 24) * 60 * 60 * 1000;
     const lastFetch = parseDbTime(last?.last);
-    if (lastFetch && Date.now() - lastFetch.getTime() < intervalMs) continue;
+    if (lastFetch && Date.now() - lastFetch.getTime() < intervalMs) {
+      nextDue = Math.min(nextDue, lastFetch.getTime() + intervalMs);
+      continue;
+    }
     const result = await fetchAndStoreRates(shop.id, shop.default_currency, { keepManual: true });
     if (!result.success) console.warn(`[Rates] Scheduled refresh failed for shop ${shop.id}:`, result.error);
+    // Retry a failed fetch in an hour rather than waiting a full interval.
+    nextDue = Math.min(nextDue, Date.now() + (result.success ? intervalMs : 60 * 60 * 1000));
   }
+  return nextDue;
 }
 
+let nextCheckAt = 0;
+let running = false;
+
 export function startRateScheduler() {
-  const run = () => refreshDueShops().catch(err => console.error('[Rates] Scheduler error:', err.message));
-  setTimeout(run, 60 * 1000);
-  setInterval(run, 60 * 60 * 1000);
+  // A saved change (new install, plan, settings) may make a shop due sooner: check on the next
+  // tick. Writes made by the refresh itself don't count.
+  onDbWrite(() => { if (!running) nextCheckAt = 0; });
+  const tick = async () => {
+    if (running || Date.now() < nextCheckAt) return;
+    running = true;
+    try {
+      nextCheckAt = await refreshDueShops();
+    } catch (err) {
+      console.error('[Rates] Scheduler error:', err.message);
+      nextCheckAt = Date.now() + 60 * 60 * 1000;
+    } finally {
+      running = false;
+    }
+  };
+  setTimeout(tick, 60 * 1000);
+  setInterval(tick, 10 * 60 * 1000); // cheap: no database access until a shop is due
 }
 
 export async function getRate(shopId, fromCurrency, toCurrency) {
